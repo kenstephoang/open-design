@@ -110,6 +110,11 @@ const residualAllowedExactPaths = new Set([
   // CI-only R2 garbage collector for orphaned preview clips + its node:test.
   "scripts/plugin-previews-gc.mjs",
   "scripts/plugin-previews-gc.test.mjs",
+  // KA fork only: the KA-PC launcher/watchdog of the source checkout, run directly by Node (it re-execs itself under
+  // Node 24 before anything is built), its side-effect-free policy module and that module's node:test coverage.
+  "od-local.mjs",
+  "ka/od-local-policy.mjs",
+  "ka/od-local-policy.test.mjs",
   "scripts/scaffold-html-ppt-skills.mjs",
   "scripts/sync-hyperframes-skill.mjs",
   "scripts/verify-media-models.mjs",

@@ -47,6 +47,17 @@
    Commit may (chot 2026-10-10, sau 7 lan daemon chet native 0xC0000409 tu 04/10, nghi may can commit memory): watchdog
    lay mau commit toan may moi 30 s, ghi "CANH BAO commit may gan tran" khi >= 95%; file chet them commitSamples +
    topPrivate (10 tien trinh giu private bytes lon nhat); `status` in dong commit.
+
+   INC-1023 (chot 2026-12-08, 11 lan daemon chet 07-08/12, moi lan trong vong 1 s sau mot lan agent-core restart):
+   - Watchdog chay nhu resident cua agent-core, trong Job KILL_ON_JOB_CLOSE. ProcDump (con cua watchdog) gan debugger vao
+     daemon; Job chet -> procdump chet -> debuggee chet 0xC000013A. Daemon do watchdog khoi lai cung nam trong Job do.
+     => Tren Windows daemon/web khoi qua WMI (`launch-detached`, ngoai moi Job, an cua so); ProcDump TAT mac dinh
+     (OD_LOCAL_PROCDUMP=1 de bat, cung qua WMI).
+   - CLI agent-core nap `--import=.../no-symlink.ts` vao NODE_OPTIONS; machine job ke thua, hook do giai `entities/decode`
+     ra entities@8 (thieu fromCodePoint) => moi lan watchdog khoi lai deu SyntaxError. => NODE_OPTIONS truyen cho tools-dev
+     bo moi co nap ma (--import/--require/--loader), ghi log phan da bo.
+   - Watchdog khong con "tam dung 30 phut": backoff 15 s -> 5 phut roi thu mai, moi lan ghi ly do (ma thoat + loi khoi dong).
+   - `node od-local.mjs doctor`: hang rao kiem song (PASS/FAIL tung dong). Chinh sach thuan: ka/od-local-policy.mjs (test: node --test ka/od-local-policy.test.mjs).
    ============================================================ */
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
@@ -56,7 +67,11 @@ import {
 import { connect, createServer } from 'node:net';
 import { uptime as osUptime } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  describeDaemonExit, parseWmiCreateOutput, RESTART_DELAY_CAP_MS, RESTART_HEALTHY_RESET_MS, restartDelayMs, sanitizeNodeOptions,
+  wmiCreateScript,
+} from './ka/od-local-policy.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 
@@ -85,21 +100,25 @@ if (Number(process.versions.node.split('.')[0]) !== NODE_MAJOR && process.env.KA
 }
 
 const TOOLS_DEV = join(ROOT, 'tools', 'dev', 'dist', 'index.mjs');
+// Rehearsal only: a lane checkout shares the live sidecar IPC endpoint unless it runs in its own tools-dev namespace.
+const TOOLS_DEV_NAMESPACE = process.env.OD_LOCAL_NAMESPACE || '';
+const toolsDevArgv = (args) => [TOOLS_DEV, ...args, ...(TOOLS_DEV_NAMESPACE && !args.includes('--namespace') ? ['--namespace', TOOLS_DEV_NAMESPACE] : [])];
 // Hai cong nay ghim cung. Daemon 7456 la cong MCP `open-design` trong
 // ~/.claude.json tro toi, doi la Claude Code mat duong sua design. Web 7457
 // ghim de bookmark duoc; khong ghim thi moi lan khoi lanh Next lay mot cong
 // ngau nhien.
-const DAEMON_PORT = '7456';
-const WEB_PORT = '7457';
+// Overrides exist only so a lane checkout can rehearse the launcher on spare ports next to the live pair.
+const DAEMON_PORT = process.env.OD_LOCAL_DAEMON_PORT || '7456';
+const WEB_PORT = process.env.OD_LOCAL_WEB_PORT || '7457';
 
 const STATE_DIR = join(ROOT, '.tmp', 'od-local');
 const DESIRED_FILE = join(STATE_DIR, 'desired.json');
 const WATCH_LOG = join(STATE_DIR, 'watchdog.log');
 const DEATHS_DIR = join(STATE_DIR, 'deaths');
 const HEALTH_FILE = join(ROOT, '.od', 'diagnostics', 'daemon-health.json');
-const DAEMON_LOG = join(ROOT, '.tmp', 'tools-dev', 'default', 'logs', 'daemon', 'latest.log');
+const DAEMON_LOG = join(ROOT, '.tmp', 'tools-dev', TOOLS_DEV_NAMESPACE || 'default', 'logs', 'daemon', 'latest.log');
 const WEB_BUILD_ID = join(ROOT, 'apps', 'web', '.next', 'BUILD_ID');
-const WATCH_PIPE = '\\\\.\\pipe\\od-local-watchdog';
+const WATCH_PIPE = `\\\\.\\pipe\\od-local-watchdog${TOOLS_DEV_NAMESPACE ? `-${TOOLS_DEV_NAMESPACE}` : ''}`;
 const WATCH_INTERVAL_MS = 15_000;
 const FATAL_REPORTS_DIR = join(ROOT, '.od', 'diagnostics', 'fatal-reports');
 // Nguong canh bao bo nho cua watchdog: ty le heap dang dung / tran V8, va mot cu nhay giua hai mau lien tiep.
@@ -125,6 +144,10 @@ const RSS_RESTART_EVERY_MS = 60 * 60_000;
 // Tat: OD_LOCAL_PROCDUMP=0. Thieu procdump64.exe thi bo qua, ghi log mot lan.
 const PROCDUMP_EXE = process.env.OD_LOCAL_PROCDUMP_EXE ?? 'D:/work/.agent-runtime/diag/procdump/procdump64.exe';
 const PROCDUMP_DUMP_DIR = process.env.OD_LOCAL_PROCDUMP_DIR ?? 'D:/work/.agent-runtime/diag/dumps';
+// INC-1023: procdump giet daemon khi chinh no chet theo Job cua watchdog -> mac dinh TAT, chi bat khi can bat dump native.
+const PROCDUMP_ON = process.platform === 'win32' && process.env.OD_LOCAL_PROCDUMP === '1';
+// Ghi vao dong "watchdog bat"; `doctor` doi chieu de biet watchdog dang chay ban da sua (khong phai ban cu con song).
+const WATCH_POLICY = 'inc1023-backoff-wmi';
 
 const C = {
   dim: (s) => `\x1b[2m${s}\x1b[0m`,
@@ -148,10 +171,13 @@ function nodeOptionsWithHeap(current) {
   return `${base} --max-old-space-size=${DAEMON_HEAP_MB}`.trim();
 }
 
+// NODE_OPTIONS of the caller minus code-loading flags (INC-1023: agent-core's no-symlink.ts resolver hook made every watchdog
+// restart load entities@8 into htmlparser2). What was dropped is logged with each launch.
+const SANITIZED_NODE_OPTIONS = sanitizeNodeOptions(process.env.NODE_OPTIONS);
 const CLAUDE_EFFORT_ENV = {
   ...process.env,
   CLAUDE_CODE_EFFORT_LEVEL: process.env.CLAUDE_CODE_EFFORT_LEVEL ?? 'high',
-  NODE_OPTIONS: nodeOptionsWithHeap(process.env.NODE_OPTIONS),
+  NODE_OPTIONS: nodeOptionsWithHeap(SANITIZED_NODE_OPTIONS.value),
 };
 
 function toolsDev(args, { capture = false } = {}) {
@@ -161,20 +187,131 @@ function toolsDev(args, { capture = false } = {}) {
     );
   }
   if (capture) {
-    return execFileSync(process.execPath, [TOOLS_DEV, ...args], {
+    return execFileSync(process.execPath, toolsDevArgv(args), {
       cwd: ROOT,
       encoding: 'utf8',
       env: CLAUDE_EFFORT_ENV,
       windowsHide: true,
     });
   }
-  const r = spawnSync(process.execPath, [TOOLS_DEV, ...args], {
+  const r = spawnSync(process.execPath, toolsDevArgv(args), {
     cwd: ROOT,
     stdio: 'inherit',
     env: CLAUDE_EFFORT_ENV,
     windowsHide: true,
   });
   return r.status === 0;
+}
+
+/*
+ * Khoi app ngoai moi Job (INC-1023 nguyen nhan 1). Lenh khoi bi goi tu watchdog (resident agent-core, trong Job
+ * KILL_ON_JOB_CLOSE) hay tu lane agent; tools-dev spawn sidecar `detached` nhung tien trinh con van thuoc Job cua cha, nen
+ * Job chet la daemon chet. WMI (Win32_Process.Create) tao tien trinh khong thuoc Job nao va khong nam trong cay cha, an cua so
+ * (ShowWindow 0). Tien trinh do chay `od-local.mjs launch-detached <token>`: doc env + args tu file token (xoa ngay), chay
+ * `tools-dev <args>`, ghi log + ket qua; ben goi cho ket qua roi in log. Tat: OD_LOCAL_WMI_LAUNCH=0.
+ */
+const WMI_LAUNCH = process.platform === 'win32' && process.env.OD_LOCAL_WMI_LAUNCH !== '0';
+const LAUNCH_DIR = join(STATE_DIR, 'launch');
+const LAUNCH_TIMEOUT_MS = 8 * 60_000;
+
+function runPowerShell(script, timeout = 60_000) {
+  return execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8', timeout, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+/** Tao `argv` (mang, hoac dong lenh tho) qua WMI; tra pid hoac null (ly do in ra console). */
+function wmiCreate(argv) {
+  try {
+    const pid = parseWmiCreateOutput(runPowerShell(wmiCreateScript(argv, ROOT)));
+    if (pid == null) console.error(C.err('WMI Win32_Process.Create khong tra pid.'));
+    return pid;
+  } catch (e) {
+    console.error(C.err(`WMI Win32_Process.Create loi: ${String(e?.stderr || e?.message || e).trim().split('\n')[0]}`));
+    return null;
+  }
+}
+
+/** `tools-dev start …` — qua WMI tren Windows (ngoai Job cua ben goi), lui ve spawn tai cho khi WMI hong. */
+async function toolsDevStart(args) {
+  if (!WMI_LAUNCH) return toolsDev(args);
+  mkdirSync(LAUNCH_DIR, { recursive: true });
+  const token = `${Date.now()}-${process.pid}`;
+  const envFile = join(LAUNCH_DIR, `${token}.env.json`);
+  const resultFile = join(LAUNCH_DIR, `${token}.result.json`);
+  const logFile = join(LAUNCH_DIR, `${token}.log`);
+  writeFileSync(envFile, JSON.stringify({ args, argv: toolsDevArgv(args), env: { ...CLAUDE_EFFORT_ENV, KA_OD_NODE_REEXEC: '1' } }));
+  if (SANITIZED_NODE_OPTIONS.stripped.length) {
+    console.log(C.dim(`NODE_OPTIONS: bo co nap ma cua ben goi: ${SANITIZED_NODE_OPTIONS.stripped.join(' ; ')}`));
+  }
+  const pid = wmiCreate([process.execPath, join(ROOT, 'od-local.mjs'), 'launch-detached', token]);
+  if (pid == null) {
+    rmSync(envFile, { force: true });
+    console.error(C.warn('Lui ve khoi tai cho (tien trinh se thuoc Job cua ben goi, co the chet theo Job).'));
+    return toolsDev(args);
+  }
+  console.log(C.dim(`tools-dev ${args.join(' ')} — chay ngoai Job qua WMI (pid ${pid}), log ${logFile}`));
+  const t0 = Date.now();
+  while (!existsSync(resultFile) && Date.now() - t0 < LAUNCH_TIMEOUT_MS) {
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  rmSync(envFile, { force: true });
+  try { process.stdout.write(readFileSync(logFile, 'utf8')); } catch { /* chua co log */ }
+  if (!existsSync(resultFile)) {
+    console.error(C.err(`tools-dev ${args.join(' ')} khong xong sau ${LAUNCH_TIMEOUT_MS / 60_000} phut (pid ${pid}).`));
+    return false;
+  }
+  try {
+    const result = JSON.parse(readFileSync(resultFile, 'utf8'));
+    return result.ok === true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(resultFile, { force: true });
+    rmSync(logFile, { force: true });
+  }
+}
+
+/** Dau ben kia cua toolsDevStart: chay trong tien trinh WMI tao. */
+function cmdLaunchDetached(token) {
+  if (!/^\d+-\d+$/.test(token ?? '')) throw new Error('launch-detached can token');
+  const envFile = join(LAUNCH_DIR, `${token}.env.json`);
+  const { args, argv, env } = JSON.parse(readFileSync(envFile, 'utf8'));
+  rmSync(envFile, { force: true }); // env co the chua secret: khong de lai tren dia
+  const logFd = openSync(join(LAUNCH_DIR, `${token}.log`), 'a');
+  let ok = false;
+  try {
+    // argv comes from the caller: namespace and port overrides live in its env, not in this WMI-created process.
+    const r = spawnSync(process.execPath, argv, {
+      cwd: ROOT, env, stdio: ['ignore', logFd, logFd], windowsHide: true,
+    });
+    ok = r.status === 0;
+    recordLaunchProvenance(args, ok);
+  } finally {
+    closeSync(logFd);
+    writeFileSync(join(LAUNCH_DIR, `${token}.result.json`), JSON.stringify({ ok, at: new Date().toISOString() }));
+  }
+}
+
+/*
+ * Which pid the WMI launcher left listening, per app. `doctor` compares it with the live listener: IsProcessInJob cannot
+ * tell this apart, because libuv puts every node process that spawns a non-detached child into its own job, so the
+ * supervisor/tsx/daemon chain always reports "in a job" even when no outside job holds it.
+ */
+const provenanceFile = (app) => join(LAUNCH_DIR, `provenance-${app}.json`);
+
+function recordLaunchProvenance(args, ok) {
+  const app = args[0] === 'start' ? args[1] : null;
+  const flag = app === 'daemon' ? '--daemon-port' : app === 'web' ? '--web-port' : null;
+  const port = flag && args.includes(flag) ? args[args.indexOf(flag) + 1] : null;
+  if (!ok || port == null) return;
+  writeFileSync(provenanceFile(app), JSON.stringify({
+    app, port, pid: listeningPid(port), via: 'wmi', launcherPid: process.pid, at: new Date().toISOString(),
+  }));
+}
+
+function readLaunchProvenance(app) {
+  try { return JSON.parse(readFileSync(provenanceFile(app), 'utf8')); } catch { return null; }
 }
 
 function statusOf(app) {
@@ -324,7 +461,7 @@ async function ensureDaemon(options = {}) {
   if (!await clearPort(DAEMON_PORT, 'daemon', options)) return null;
 
   console.log('Dang khoi daemon...');
-  if (!toolsDev(['start', 'daemon', '--daemon-port', DAEMON_PORT])) {
+  if (!await toolsDevStart(['start', 'daemon', '--daemon-port', DAEMON_PORT])) {
     console.error(C.err('Khoi daemon that bai. Log: .tmp\\tools-dev\\default\\logs\\daemon\\'));
     return null;
   }
@@ -346,7 +483,7 @@ async function ensureServer(options) {
 
   console.log('Dang khoi web...');
   if (!await clearPort(WEB_PORT, 'web', options)) return null;
-  if (!toolsDev(['start', 'web', '--daemon-port', DAEMON_PORT, '--web-port', WEB_PORT, ...prodWebArgs()])) {
+  if (!await toolsDevStart(['start', 'web', '--daemon-port', DAEMON_PORT, '--web-port', WEB_PORT, ...prodWebArgs()])) {
     console.error(C.err('Khoi web that bai. Log: .tmp\\tools-dev\\default\\logs\\web\\'));
     return null;
   }
@@ -1126,14 +1263,26 @@ async function cmdWatch() {
     }
     throw e;
   }
-  wlog('watchdog bat', { pid: process.pid, intervalMs: WATCH_INTERVAL_MS });
+  wlog('watchdog bat', {
+    pid: process.pid, intervalMs: WATCH_INTERVAL_MS, policy: WATCH_POLICY, wmiLaunch: WMI_LAUNCH, procdump: PROCDUMP_ON,
+    restartDelayCapMs: RESTART_DELAY_CAP_MS, nodeOptionsStripped: SANITIZED_NODE_OPTIONS.stripped,
+  });
 
   let daemonMiss = 0;
   let webMiss = 0;
   let hung = 0;
   let cleanNoted = false;
-  const restarts = [];
-  let pausedUntil = 0;
+  // Backoff theo tung app: attempts = so lan khoi lai tu lan cuoi app song on dinh >= RESTART_HEALTHY_RESET_MS.
+  const backoff = { daemon: { attempts: 0, nextAt: 0, healthySince: null }, web: { attempts: 0, nextAt: 0, healthySince: null } };
+  function noteHealthy(kind, now) {
+    const b = backoff[kind];
+    if (b.healthySince == null) b.healthySince = now;
+    if (b.attempts > 0 && now - b.healthySince >= RESTART_HEALTHY_RESET_MS) {
+      wlog(`${kind} song on dinh — xoa backoff`, { attempts: b.attempts });
+      b.attempts = 0;
+      b.nextAt = 0;
+    }
+  }
 
   // Canh bao truoc khi cham tran: moi nguong mot lan cho moi lan khoi daemon, va moi cu nhay >= HEAP_JUMP_WARN_MB
   // giua hai mau lien tiep (daemon lay mau moi phut). Chi ghi log — watchdog khong tu khoi lai daemon vi bo nho,
@@ -1174,18 +1323,17 @@ async function cmdWatch() {
   tickCommit();
   setInterval(tickCommit, COMMIT_SAMPLE_MS);
 
-  // Khoi lai qua dung ham cua lenh tay (ensureDaemon/ensureServer). Qua 3 lan
-  // trong 15 phut thi dung 30 phut: chet lien tuc la loi that, khoi lai mai chi
-  // che no di va an CPU.
+  // Khoi lai qua dung ham cua lenh tay (ensureDaemon/ensureServer). Khong bao gio bo cuoc (INC-1023: ban cu dung 30 phut
+  // sau 3 lan that bai, daemon nam chet > 25 phut): giua hai lan thu cho restartDelayMs (15 s -> tran 5 phut), moi lan ghi
+  // ly do — ma thoat + dong loi cua lan khoi truoc, doc tu log daemon.
   async function restart(kind, health) {
     const now = Date.now();
-    while (restarts.length && now - restarts[0] > 15 * 60_000) restarts.shift();
-    if (restarts.length >= 3) {
-      pausedUntil = now + 30 * 60_000;
-      wlog('chet lien tuc — tam dung khoi lai 30 phut', { kind, restarts: restarts.length });
-      return;
-    }
-    restarts.push(now);
+    const b = backoff[kind];
+    b.healthySince = null;
+    if (now < b.nextAt) return;
+    b.attempts += 1;
+    const attempt = b.attempts;
+    const reason = kind === 'daemon' ? describeDaemonExit(tailLines(DAEMON_LOG, 400)) : null;
     // Health con "running" nhung may da khoi dong lai sau mau cuoi: khong phai chet, dung ghi file chet (10/10: reboot
     // nang Node bi dem thanh mot lan chet 0xC0000409 trong bang thong ke).
     const bootAt = now - osUptime() * 1000;
@@ -1194,41 +1342,42 @@ async function cmdWatch() {
       wlog('daemon mat do may khoi dong lai — khoi lai, khong tinh la chet', { bootAt: new Date(bootAt).toISOString(), lastSeen: health.updatedAt });
       const ok = await ensureDaemon();
       wlog(`daemon khoi lai ${ok ? 'xong' : 'THAT BAI'}`);
+      b.nextAt = Date.now() + restartDelayMs(attempt);
       return;
     }
-    const evidence = recordDeath(kind, health, commitRing.slice());
-    wlog(`${kind} chet — khoi lai`, { health, evidence });
+    // File chet ~25 KB: ghi o lan dau cua chuoi va moi 12 lan sau do (tran 5 phut -> ~1 file/gio khi hong keo dai).
+    const evidence = attempt === 1 || attempt % 12 === 0 ? recordDeath(kind, health, commitRing.slice()) : null;
+    wlog(`${kind} chet — khoi lai (lan ${attempt})`, { reason, nodeOptionsStripped: SANITIZED_NODE_OPTIONS.stripped, health, evidence });
     const ok = kind === 'daemon' ? await ensureDaemon() : await ensureServer();
-    wlog(`${kind} khoi lai ${ok ? 'xong' : 'THAT BAI'}`);
+    const delay = restartDelayMs(attempt);
+    b.nextAt = Date.now() + delay;
+    if (ok) {
+      wlog(`${kind} khoi lai xong (lan ${attempt})`);
+    } else {
+      const after = kind === 'daemon' ? describeDaemonExit(tailLines(DAEMON_LOG, 400)) : null;
+      wlog(`${kind} khoi lai THAT BAI (lan ${attempt}) — thu lai sau ${Math.round(delay / 1000)} s`, { reason: after });
+    }
   }
 
-  // Gan ProcDump vao daemon pid moi (xem PROCDUMP_EXE). procdump thoat ngay neu da co debugger khac gan — chi ghi log.
+  // Gan ProcDump vao daemon pid moi (xem PROCDUMP_EXE) — chi khi OD_LOCAL_PROCDUMP=1. Debugger chet thi debuggee chet
+  // (0xC000013A): procdump con cua watchdog nam trong Job cua resident agent-core va da giet daemon o moi lan Core restart
+  // (INC-1023). Nen procdump bat qua WMI (ngoai Job), stdout ghi ra file qua cmd.
   let procdumpPid = null;
   let procdumpMissingLogged = false;
   function ensureProcdump(health) {
-    if (process.env.OD_LOCAL_PROCDUMP === '0' || process.platform !== 'win32') return;
+    if (!PROCDUMP_ON) return;
     if (!health || health.state !== 'running' || !(health.pid > 0) || health.pid === procdumpPid) return;
     if (!existsSync(PROCDUMP_EXE)) {
       if (!procdumpMissingLogged) { procdumpMissingLogged = true; wlog('procdump khong co — khong gac dump', { exe: PROCDUMP_EXE }); }
       return;
     }
     try { mkdirSync(PROCDUMP_DUMP_DIR, { recursive: true }); } catch { /* ghi log o duoi */ }
-    // stdout/stderr cua procdump ghi ra file rieng: do la bang chung procdump da gan, da thay exception gi, va vi sao thoat.
     const logPath = join(PROCDUMP_DUMP_DIR, `procdump-${health.pid}.log`);
-    let logFd = null;
-    try { logFd = openSync(logPath, 'a'); } catch { /* khong co log van gac */ }
-    const child = spawn(PROCDUMP_EXE, ['-accepteula', '-e', '-ma', String(health.pid), PROCDUMP_DUMP_DIR], {
-      detached: true, // console-ok: debugger phai song qua watchdog; entry tu viet, moi spawn trong file nay co windowsHide
-      stdio: ['ignore', logFd ?? 'ignore', logFd ?? 'ignore'],
-      windowsHide: true,
-    });
-    const daemonPid = health.pid;
-    child.once('error', (e) => wlog('procdump loi', { pid: daemonPid, error: String(e?.message ?? e) }));
-    child.once('exit', (code, signal) => wlog('procdump thoat', { daemonPid, procdumpPid: child.pid, code, signal, log: logPath }));
-    child.unref();
-    if (logFd != null) { try { closeSync(logFd); } catch { /* fd da sang con */ } }
-    procdumpPid = daemonPid;
-    wlog('procdump gac daemon', { daemonPid, procdumpPid: child.pid, dumpDir: PROCDUMP_DUMP_DIR, log: logPath });
+    const line = `""${PROCDUMP_EXE}" -accepteula -e -ma ${health.pid} "${PROCDUMP_DUMP_DIR}" >> "${logPath}" 2>&1"`;
+    const pid = wmiCreate(`cmd.exe /d /s /c ${line}`);
+    procdumpPid = health.pid;
+    wlog(pid == null ? 'procdump KHONG gan duoc (WMI loi)' : 'procdump gac daemon (ngoai Job, qua WMI)',
+      { daemonPid: health.pid, wrapperPid: pid, dumpDir: PROCDUMP_DUMP_DIR, log: logPath });
   }
 
   // Khoi lai phong ngua khi RSS cao va daemon ranh (xem RSS_RESTART_MB). Ghi file chung thu muc deaths voi kind
@@ -1266,11 +1415,11 @@ async function cmdWatch() {
   for (;;) {
     await new Promise((r) => setTimeout(r, WATCH_INTERVAL_MS));
     try {
-      if (Date.now() < pausedUntil) continue;
       const desired = readDesired();
 
       const daemonUp = await httpOk(`http://127.0.0.1:${DAEMON_PORT}/api/health`, 5_000);
       if (daemonUp) {
+        noteHealthy('daemon', Date.now());
         if (hung >= 4) wlog('daemon tra loi lai', { sauSoLanTreo: hung });
         daemonMiss = 0;
         hung = 0;
@@ -1306,11 +1455,126 @@ async function cmdWatch() {
         }
       } else {
         webMiss = 0;
+        if (desired.web && daemonNow) noteHealthy('web', Date.now());
       }
     } catch (e) {
       wlog('loi vong gac', { error: String(e?.stack ?? e) });
     }
   }
+}
+
+/* ---------------------------------------------------------------- */
+/* Doctor — hang rao kiem song INC-1023                              */
+
+/** Moi tien trinh: pid, cha, ten, dong lenh (mot lan goi CIM). */
+function processTable() {
+  const out = runPowerShell('Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress', 60_000);
+  const rows = JSON.parse(out);
+  return new Map((Array.isArray(rows) ? rows : [rows]).map((r) => [r.ProcessId, r]));
+}
+
+/** pid -> true (trong Job) | false | null (khong mo duoc). */
+function inJob(pids) {
+  const result = new Map();
+  if (!pids.length) return result;
+  const out = runPowerShell([
+    "Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class KaOdJob{[DllImport(\"kernel32.dll\",SetLastError=true)]public static extern IntPtr OpenProcess(uint a,bool b,int p);[DllImport(\"kernel32.dll\",SetLastError=true)]public static extern bool IsProcessInJob(IntPtr h,IntPtr j,out bool r);[DllImport(\"kernel32.dll\")]public static extern bool CloseHandle(IntPtr h);}'",
+    `foreach ($p in @(${pids.join(',')})) { $h=[KaOdJob]::OpenProcess(0x1000,$false,$p); if ($h -eq [IntPtr]::Zero) { "$p=null"; continue }; $r=$false; [void][KaOdJob]::IsProcessInJob($h,[IntPtr]::Zero,[ref]$r); [void][KaOdJob]::CloseHandle($h); "$p=$r" }`,
+  ].join('; '));
+  for (const line of out.split(/\r?\n/)) {
+    const m = line.trim().match(/^(\d+)=(True|False|null)$/);
+    if (m) result.set(Number(m[1]), m[2] === 'null' ? null : m[2] === 'True');
+  }
+  return result;
+}
+
+/** Hook resolver cua agent-core (no-symlink.ts) tren may nay, neu co — chinh thu da lam hong cac lan khoi lai cua watchdog. */
+function agentCoreResolverHook() {
+  // Walk up from ROOT: the deployed checkout and lane worktrees sit at different depths under the machine root.
+  let base = null;
+  for (let dir = ROOT; ; dir = dirname(dir)) {
+    const candidate = join(dir, '.agent-runtime', 'core-v2-selfhost');
+    if (existsSync(candidate)) { base = candidate; break; }
+    if (dirname(dir) === dir) return null;
+  }
+  try {
+    for (const host of readdirSync(base)) {
+      const builds = join(base, host, 'core', 'release', 'builds');
+      let names = [];
+      try { names = readdirSync(builds); } catch { continue; }
+      const hit = names.map((b) => join(builds, b, 'tools', 'cutover', 'no-symlink.ts')).filter((f) => existsSync(f))
+        .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+      if (hit) return hit;
+    }
+  } catch { /* khong co agent-core */ }
+  return null;
+}
+
+/** htmlparser2 co nap duoc duoi NODE_OPTIONS nay khong (dung duong import cua daemon: dist esm trong store). */
+function loadsHtmlparser2(nodeOptions) {
+  const store = join(ROOT, 'node_modules', '.pnpm');
+  const dir = readdirSync(store).find((e) => e.startsWith('htmlparser2@10.'));
+  if (!dir) return { ok: false, detail: 'khong thay htmlparser2@10 trong store' };
+  const entry = pathToFileURL(join(store, dir, 'node_modules', 'htmlparser2', 'dist', 'esm', 'index.js')).href;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(entry)}); console.log('loaded')`], {
+    env: { ...process.env, NODE_OPTIONS: nodeOptions }, encoding: 'utf8', windowsHide: true, timeout: 60_000,
+  });
+  const err = String(r.stderr ?? '').split(/\r?\n/).find((l) => /Error/.test(l)) ?? '';
+  return { ok: r.status === 0 && /loaded/.test(r.stdout), detail: r.status === 0 ? 'loaded' : err.trim().slice(0, 200) };
+}
+
+async function cmdDoctor(json) {
+  const checks = [];
+  const add = (name, ok, detail) => checks.push({ name, ok, detail });
+
+  // 1. Watchdog song va dang chay ban da sua (khong bo cuoc, khoi qua WMI).
+  const running = await watchdogRunning();
+  const lastStart = (tailLines(WATCH_LOG, 3000) ?? '').split('\n').filter((l) => l.includes(' watchdog bat ')).pop() ?? '';
+  add('watchdog-policy', running && lastStart.includes(`"policy":"${WATCH_POLICY}"`),
+    !running ? 'watchdog KHONG chay' : lastStart ? lastStart.trim().slice(0, 240) : 'khong co dong "watchdog bat" trong watchdog.log');
+
+  // 2. The listening daemon is the one the WMI launcher started (outside every caller job), not one a jobbed caller spawned.
+  const desired = readDesired();
+  const pid = listeningPid(DAEMON_PORT);
+  if (process.platform !== 'win32') {
+    add('daemon-launch', true, 'khong phai Windows');
+  } else if (pid == null) {
+    add('daemon-launch', !desired.daemon, desired.daemon ? `khong co tien trinh nghe ${DAEMON_PORT}` : 'daemon dang tat theo desired.json');
+  } else {
+    const rec = readLaunchProvenance('daemon');
+    add('daemon-launch', rec?.via === 'wmi' && rec.pid === pid, rec
+      ? `dang nghe pid ${pid}; ban ghi WMI: pid ${rec.pid} luc ${rec.at}${rec.pid === pid ? '' : ' — daemon nay KHONG do launcher WMI khoi'}`
+      : `dang nghe pid ${pid}; khong co ban ghi launcher WMI — nguon goc khong ro (co the thuoc Job cua ben goi)`);
+    const table = processTable();
+    // 3. Khong debugger nao gan vao daemon ma lai nam trong Job (debugger chet -> daemon chet 0xC000013A).
+    // procdump spawns no child, so IsProcessInJob is not polluted by libuv's self-join here.
+    const dbg = [...table.values()].filter((p) => /procdump/i.test(p.Name ?? '') && new RegExp(`\\s${pid}(\\s|$)`).test(p.CommandLine ?? ''));
+    const dbgJobs = inJob(dbg.map((p) => p.ProcessId));
+    const badDbg = dbg.filter((p) => dbgJobs.get(p.ProcessId) !== false);
+    add('daemon-debugger', badDbg.length === 0, dbg.length
+      ? dbg.map((p) => `procdump ${p.ProcessId} ${dbgJobs.get(p.ProcessId) === false ? 'ngoai Job' : 'TRONG Job'}`).join(', ')
+      : 'khong co procdump gan vao daemon');
+  }
+
+  // 4. Env khoi daemon nap duoc htmlparser2 ca khi ben goi mang hook resolver cua agent-core trong NODE_OPTIONS.
+  const hook = agentCoreResolverHook();
+  if (!hook) {
+    add('launch-env', true, 'may khong co agent-core no-symlink.ts — khong co nguon gay loi nay');
+  } else {
+    const callerOptions = `--import=${pathToFileURL(hook).href} ${process.env.NODE_OPTIONS ?? ''}`.trim();
+    const fixed = loadsHtmlparser2(nodeOptionsWithHeap(sanitizeNodeOptions(callerOptions).value));
+    const raw = loadsHtmlparser2(callerOptions);
+    add('launch-env', fixed.ok, `env da loc: ${fixed.detail}; env tho (do doi chung): ${raw.ok ? 'loaded' : raw.detail}`);
+  }
+
+  const failed = checks.filter((c) => !c.ok);
+  if (json) {
+    console.log(JSON.stringify({ ok: failed.length === 0, checks }, null, 2));
+  } else {
+    for (const c of checks) console.log(`${c.ok ? 'PASS' : 'FAIL'} ${c.name} — ${c.detail}`);
+    console.log(failed.length ? `FAIL doctor (${failed.length}/${checks.length})` : `PASS doctor (${checks.length} kiem)`);
+  }
+  process.exitCode = failed.length ? 1 : 0;
 }
 
 /* ---------------------------------------------------------------- */
@@ -1327,8 +1591,10 @@ try {
     case 'update': await cmdUpdate(rest.includes('--apply'), options); break;
     case 'build-web': cmdBuildWeb(); break;
     case 'watch': await cmdWatch(); break;
+    case 'doctor': await cmdDoctor(rest.includes('--json')); break;
+    case 'launch-detached': cmdLaunchDetached(rest[0]); break;
     default:
-      console.log('Dung: node od-local.mjs <status|daemon|server|desktop|stop [desktop]|update [--apply]|build-web|watch> [--takeover] [--force]');
+      console.log('Dung: node od-local.mjs <status|daemon|server|desktop|stop [desktop]|update [--apply]|build-web|watch|doctor [--json]> [--takeover] [--force]');
       process.exitCode = 1;
   }
 } catch (err) {
