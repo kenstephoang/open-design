@@ -857,9 +857,87 @@ function rememberDetectedLiveModels(
   rememberLiveModels(agent.id, agent.models, scope);
 }
 
+/**
+ * How long a detection pass is reused by callers that only ask "which CLIs are
+ * available" (run analytics, default-agent pick for a run or routine). A pass
+ * spawns a version probe per installed CLI and walks PATH for every agent;
+ * on Windows each `spawn` and the PATH walk run on the event loop, and one
+ * pass blocked the daemon for 4-12 s on a loaded KA-PC host (INC-1023). Run
+ * analytics ran a full pass for every run, so a busy daemon stalled once per
+ * run. The UI's `/api/agents` stays fresh and refreshes this memo.
+ */
+export const DETECTED_AGENTS_REUSE_MS = 60_000;
+
+type DetectedAgentsMemoEntry = { at: number; result: Promise<DetectedAgent[]> };
+
+/**
+ * Single-flight + max-age memo around a detection function, keyed by the
+ * configured env. Concurrent callers share one pass; a failed pass is not kept.
+ */
+export function createDetectedAgentsMemo(
+  fresh: (env: Record<string, Record<string, string>>) => Promise<DetectedAgent[]>,
+  options: { maxAgeMs?: number; now?: () => number; maxEntries?: number } = {},
+) {
+  const maxAgeMs = options.maxAgeMs ?? DETECTED_AGENTS_REUSE_MS;
+  const now = options.now ?? Date.now;
+  const maxEntries = options.maxEntries ?? 8;
+  const entries = new Map<string, DetectedAgentsMemoEntry>();
+  const keyOf = (env: Record<string, Record<string, string>>) => JSON.stringify(env ?? {});
+  const store = (key: string, result: Promise<DetectedAgent[]>, at: number) => {
+    entries.delete(key);
+    entries.set(key, { at, result });
+    while (entries.size > maxEntries) entries.delete(entries.keys().next().value as string);
+    result.catch(() => {
+      if (entries.get(key)?.result === result) entries.delete(key);
+    });
+  };
+  return {
+    get(env: Record<string, Record<string, string>> = {}): Promise<DetectedAgent[]> {
+      const key = keyOf(env);
+      const hit = entries.get(key);
+      if (hit && now() - hit.at < maxAgeMs) return hit.result;
+      const result = fresh(env);
+      store(key, result, now());
+      return result;
+    },
+    remember(env: Record<string, Record<string, string>>, agents: DetectedAgent[]): void {
+      store(keyOf(env), Promise.resolve(agents), now());
+    },
+    clear(): void {
+      entries.clear();
+    },
+  };
+}
+
+const detectedAgentsMemo = createDetectedAgentsMemo((env) => detectAgentsFresh(env));
+
+/**
+ * Detection result no older than {@link DETECTED_AGENTS_REUSE_MS}, shared by
+ * concurrent callers. Use for availability lookups on hot paths; use
+ * {@link detectAgents} where the user asked for a fresh probe.
+ */
+export function detectAgentsReusable(
+  configuredEnvByAgent: Record<string, Record<string, string>> = {},
+): Promise<DetectedAgent[]> {
+  return detectedAgentsMemo.get(configuredEnvByAgent);
+}
+
+export function resetDetectedAgentsMemoForTests(): void {
+  detectedAgentsMemo.clear();
+}
+
+/** A fresh detection pass; the result also refreshes the memo behind {@link detectAgentsReusable}. */
 export async function detectAgents(
   configuredEnvByAgent: Record<string, Record<string, string>> = {},
 ) {
+  const results = await detectAgentsFresh(configuredEnvByAgent);
+  detectedAgentsMemo.remember(configuredEnvByAgent, results);
+  return results;
+}
+
+async function detectAgentsFresh(
+  configuredEnvByAgent: Record<string, Record<string, string>> = {},
+): Promise<DetectedAgent[]> {
   const results = await Promise.all(
     AGENT_DEFS.map((def) => detectAgent(def, configuredEnvForAgent(configuredEnvByAgent, def.id))),
   );
