@@ -106,6 +106,34 @@ function amrAnalyticsIdentityEnv(
  * an unknown env key. A value the user set (inherited env, or Settings → Local
  * CLI → Advanced) wins, per the precedence rules above.
  */
+/**
+ * How long one read of the OS proxy setting is reused. `resolveSystemProxyEnv`
+ * shells out synchronously (three `reg query` on Windows, `scutil` on macOS);
+ * on a loaded Windows host one read took 79 ms median and 946 ms at worst, and
+ * it ran on the event loop for every agent probe and spawn — a single
+ * `detectAgents` pass blocked the daemon once per installed CLI (INC-1023).
+ * Proxy settings change rarely and a spawn within this window of a change is
+ * acceptable, so the read is shared across a burst of spawns.
+ */
+export const SYSTEM_PROXY_ENV_TTL_MS = 30_000;
+
+let systemProxyEnvCache: { env: RuntimeEnvMap; readAt: number } | null = null;
+
+/** The OS proxy environment, read at most once per {@link SYSTEM_PROXY_ENV_TTL_MS}. */
+export function cachedSystemProxyEnv(): RuntimeEnvMap {
+  const now = Date.now();
+  if (systemProxyEnvCache && now - systemProxyEnvCache.readAt < SYSTEM_PROXY_ENV_TTL_MS) {
+    return { ...systemProxyEnvCache.env };
+  }
+  const env = resolveSystemProxyEnv();
+  systemProxyEnvCache = { env, readAt: now };
+  return { ...env };
+}
+
+export function resetSystemProxyEnvCacheForTests(): void {
+  systemProxyEnvCache = null;
+}
+
 function applyClaudeTaskToolEnv(env: NodeJS.ProcessEnv): void {
   if (typeof env.CLAUDE_CODE_ENABLE_TODO_TOOLS === 'string') return;
   env.CLAUDE_CODE_ENABLE_TODO_TOOLS = '1';
@@ -115,7 +143,7 @@ export function spawnEnvForAgent(
   agentId: string,
   baseEnv: RuntimeEnvMap,
   configuredEnv: unknown = {},
-  systemProxyEnv: RuntimeEnvMap = resolveSystemProxyEnv(),
+  systemProxyEnv: RuntimeEnvMap = cachedSystemProxyEnv(),
   options: SpawnEnvOptions = {},
 ): NodeJS.ProcessEnv {
   const sandboxRuntime = sandboxRuntimeConfigForBaseEnv(baseEnv);

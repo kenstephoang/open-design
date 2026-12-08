@@ -240,6 +240,7 @@ import {
   checkWindowsCmdShimCommandLineBudget,
   checkWindowsDirectExeCommandLineBudget,
   detectAgents,
+  detectAgentsReusable,
   getAgentDef,
   isKnownModel,
   isKnownReasoningEffort,
@@ -8691,7 +8692,7 @@ export async function startServer({
     design,
     workspaceContext: collab.workspaceContext,
     paths: { PROJECTS_DIR, RUNTIME_DATA_DIR },
-    agents: { detectAgents },
+    agents: { detectAgents: detectAgentsReusable },
     telemetry: {
       reportRunCompletionTelemetryFallback,
       resolveRunProjectKindForAnalytics,
@@ -9857,7 +9858,7 @@ export async function startServer({
         : null;
       let detectedAgentName: string | null = null;
       if (!agentId) {
-        const agents = await detectAgents(config.agentCliEnv ?? {}).catch(() => []);
+        const agents = await detectAgentsReusable(config.agentCliEnv ?? {}).catch(() => []);
         const available = agents.find((agent) => agent.available);
         agentId = available?.id ?? null;
         detectedAgentName = available?.name ?? null;
@@ -18075,7 +18076,7 @@ export async function startServer({
       ? appConfig.agentId
       : null;
     if (!agentId) {
-      const agents = await detectAgents(appConfig.agentCliEnv ?? {}).catch(() => []);
+      const agents = await detectAgentsReusable(appConfig.agentCliEnv ?? {}).catch(() => []);
       agentId = agents.find((agent) => agent.available)?.id ?? null;
     }
     if (!agentId) throw new Error('No available agent is configured for Orbit. Choose an agent in Settings first.');
@@ -18242,7 +18243,7 @@ export async function startServer({
     resources: { listAllSkillLikeEntries },
     http: httpDeps,
     paths: { BUNDLED_PLUGINS_DIR, PROJECTS_DIR, RUNTIME_DATA_DIR },
-    agents: { detectAgents, getAgentDef },
+    agents: { detectAgents: detectAgentsReusable, getAgentDef },
     chat: { prepareOdNextInitialPromptBundle, startChatRun },
     lifecycle: { isDaemonShuttingDown: () => daemonShuttingDown },
     plugins: {
@@ -18320,7 +18321,7 @@ export async function startServer({
     let agentId = routine.agentId
       || (typeof appConfig.agentId === 'string' && appConfig.agentId ? appConfig.agentId : null);
     if (!agentId) {
-      const agents = await detectAgents(appConfig.agentCliEnv ?? {}).catch(() => []);
+      const agents = await detectAgentsReusable(appConfig.agentCliEnv ?? {}).catch(() => []);
       agentId = agents.find((agent) => agent.available)?.id ?? null;
     }
     if (!agentId) {

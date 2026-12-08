@@ -8,6 +8,7 @@ import {
   antigravity, assert, chmodSync, detectAgents, detectAgentsStream, inspectAgentExecutableResolution, join, minimalAgentDef, mkdirSync, mkdtempSync, opencode, resolveAgentExecutable, rmSync, spawnEnvForAgent, tmpdir, withEnvSnapshot, withPlatform, writeFileSync,
 } from './helpers/test-helpers.js';
 import { isCursorAuthFailureText } from '../../src/runtimes/auth.js';
+import { resetSystemProxyEnvCacheForTests } from '../../src/runtimes/env.js';
 import { agentCapabilities } from '../../src/runtimes/capabilities.js';
 import { getRememberedLiveModels } from '../../src/runtimes/models.js';
 
@@ -269,7 +270,8 @@ test('spawnEnvForAgent applies system proxy env to all agent runtimes before bas
   assert.equal(env.PATH, '/usr/bin');
 });
 
-test('spawnEnvForAgent resolves system proxy env for each default agent launch', () => {
+test('spawnEnvForAgent resolves system proxy env for a default agent launch, once per cache window', () => {
+  resetSystemProxyEnvCacheForTests();
   const proxySpy = vi.spyOn(platform, 'resolveSystemProxyEnv').mockReturnValue({
     HTTPS_PROXY: 'http://system-https:7891',
     NODE_USE_ENV_PROXY: '1',
@@ -277,12 +279,14 @@ test('spawnEnvForAgent resolves system proxy env for each default agent launch',
 
   try {
     const env = spawnEnvForAgent('opencode', { PATH: '/usr/bin' });
+    spawnEnvForAgent('opencode', { PATH: '/usr/bin' });
 
     assert.deepEqual(proxySpy.mock.calls, [[]]);
     assert.equal(env.HTTPS_PROXY, 'http://system-https:7891');
     assert.equal(env.PATH, '/usr/bin');
   } finally {
     proxySpy.mockRestore();
+    resetSystemProxyEnvCacheForTests();
   }
 });
 
