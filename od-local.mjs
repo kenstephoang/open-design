@@ -21,7 +21,8 @@
      node od-local.mjs stop desktop      chi dong cua so, server van chay
      node od-local.mjs update            xem co ban PHAT HANH moi khong (tag open-design-v*)
      node od-local.mjs update --apply    xep commit rieng len tag moi + chuyen nhanh ka/v<x.y.z> + cai lai + build lai (ca web)
-     node od-local.mjs build-web         build lai web ban production (web phai dang tat)
+     node od-local.mjs ports             commit KA tren cac nhanh ka/* chua co trong HEAD (--target <ref>, --source <ref>, --json)
+     node od-local.mjs build-web        build lai web ban production (web phai dang tat)
      node od-local.mjs watch             watchdog: daemon/web chet khong sach thi khoi lai
 
    Cong ghim: daemon 7456 (MCP `open-design` tro vao day), web 7457.
@@ -57,6 +58,8 @@
      ra entities@8 (thieu fromCodePoint) => moi lan watchdog khoi lai deu SyntaxError. => NODE_OPTIONS truyen cho tools-dev
      bo moi co nap ma (--import/--require/--loader), ghi log phan da bo.
    - Watchdog khong con "tam dung 30 phut": backoff 15 s -> 5 phut roi thu mai, moi lan ghi ly do (ma thoat + loi khoi dong).
+   - `node od-local.mjs ports`: commit KA tren ka/* chua vao nhanh dich; `update --apply` tu choi chuyen nhanh khi con thieu
+     (port bang cherry-pick -x hoac ghi ka/release-ports.json kem reason). Test: node --test ka/release-ports.test.mjs.
    - `node od-local.mjs doctor`: hang rao kiem song (PASS/FAIL tung dong). Chinh sach thuan: ka/od-local-policy.mjs (test: node --test ka/od-local-policy.test.mjs).
    ============================================================ */
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -72,6 +75,7 @@ import {
   describeDaemonExit, parseWmiCreateOutput, RESTART_DELAY_CAP_MS, RESTART_HEALTHY_RESET_MS, restartDelayMs, sanitizeNodeOptions,
   wmiCreateScript, isStaleStampRefusal, carriesStamp, staleStampAction, STALE_STAMP_MIN_AGE_MS,
 } from './ka/od-local-policy.mjs';
+import { LEDGER_FILE, releasePortLedger } from './ka/release-ports.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 
@@ -975,6 +979,15 @@ async function applyRelease({ branch, latest, patches, force }) {
   console.log(C.ok(`Da xep ${kept}/${patches.length} commit rieng len ${latest} (${newHead.slice(0, 7)}).`));
   }
 
+  // INC-1023: moving to a release branch that lacks a KA fix lost three of them. Refuse until each is in, equivalent or marked.
+  const ports = releasePortGate(newHead, [branch === 'HEAD' ? git(['rev-parse', 'HEAD']) : branch]);
+  if (!ports.ok) {
+    printPortLedger(ports);
+    console.error(C.err(`\nNhanh moi thieu commit KA — chua dung server, chua chuyen nhanh. Port (cherry-pick -x) vao ${newBranch} hoac ghi ${LEDGER_FILE} (status ported|dropped + reason).`));
+    process.exitCode = 1;
+    return;
+  }
+
   // Dung ca daemon ngoai tools-dev: build se ghi de apps/daemon/dist, ma
   // tien trinh dang chay khoa file do tren Windows.
   console.log('\nDong cac tien trinh dang chay...');
@@ -1010,6 +1023,53 @@ async function applyRelease({ branch, latest, patches, force }) {
 
   console.log(C.ok(`\nDa cap nhat len ${latest} (nhanh ${newBranch}, ${git(['rev-parse', '--short', 'HEAD'])}). Nhanh cu ${branch} van giu.`));
   console.log('Mo lai bang: start-open-design-desktop.cmd');
+}
+
+/* ---------------------------------------------------------------- */
+/* Release-port gate (INC-1023)                                      */
+
+/** Local ka/* branches plus `extra` refs. */
+function kaReleaseSources(extra = []) {
+  const heads = git(['for-each-ref', '--format=%(refname:short)', 'refs/heads/ka/']).split('\n').filter(Boolean);
+  return [...new Set([...extra, ...heads])].filter((ref) => ref && ref !== 'HEAD');
+}
+
+function releasePortGate(target, extraSources = [], { sources } = {}) {
+  const ledgerPath = join(ROOT, LEDGER_FILE);
+  return releasePortLedger({
+    git,
+    target,
+    sources: sources ?? kaReleaseSources(extraSources),
+    ledgerText: existsSync(ledgerPath) ? readFileSync(ledgerPath, 'utf8') : '',
+  });
+}
+
+function printPortLedger(r) {
+  const short = (sha) => sha.slice(0, 10);
+  console.log(C.dim(`dich: ${r.target} · goc phat hanh: ${r.targetBase ?? '(khong xac dinh)'}`));
+  for (const e of r.entries) {
+    const why = e.state === 'equivalent' ? ` = ${short(e.by)}` : e.reason ? ` — ${e.reason}` : '';
+    const line = `${e.state.padEnd(10)} ${short(e.sha)} ${e.subject} [${e.source}]${why}`;
+    console.log(e.state === 'missing' ? C.err(line) : line);
+  }
+  for (const s of r.unknownSources) console.log(C.err(`unknown    ${s}: khong co tag open-design-v* nao — khong tach duoc commit KA`));
+  for (const err of r.ledgerErrors) console.log(C.err(`ledger     ${err}`));
+}
+
+function cmdPorts(args) {
+  const values = (flag) => args.flatMap((a, i) => (a === flag && args[i + 1] ? [args[i + 1]] : []));
+  const target = values('--target').at(-1) ?? 'HEAD';
+  const explicit = values('--source');
+  const r = releasePortGate(target, [], explicit.length ? { sources: explicit } : {});
+  if (args.includes('--json')) {
+    console.log(JSON.stringify(r, null, 2));
+  } else {
+    printPortLedger(r);
+    console.log(r.ok
+      ? `PASS ports (${r.entries.length} commit KA)`
+      : `FAIL ports (${r.missing.length} thieu, ${r.unknownSources.length} nguon khong ro, ${r.ledgerErrors.length} loi ledger)`);
+  }
+  process.exitCode = r.ok ? 0 : 1;
 }
 
 /* ---------------------------------------------------------------- */
@@ -1633,11 +1693,12 @@ try {
     case 'stop': await cmdStop(rest.find((a) => !a.startsWith('--')), options); break;
     case 'update': await cmdUpdate(rest.includes('--apply'), options); break;
     case 'build-web': cmdBuildWeb(); break;
+    case 'ports': cmdPorts(rest); break;
     case 'watch': await cmdWatch(); break;
     case 'doctor': await cmdDoctor(rest.includes('--json')); break;
     case 'launch-detached': cmdLaunchDetached(rest[0]); break;
     default:
-      console.log('Dung: node od-local.mjs <status|daemon|server|desktop|stop [desktop]|update [--apply]|build-web|watch|doctor [--json]> [--takeover] [--force]');
+      console.log('Dung: node od-local.mjs <status|daemon|server|desktop|stop [desktop]|update [--apply]|ports [--target <ref>] [--source <ref>] [--json]|build-web|watch|doctor [--json]> [--takeover] [--force]');
       process.exitCode = 1;
   }
 } catch (err) {

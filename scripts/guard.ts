@@ -115,6 +115,9 @@ const residualAllowedExactPaths = new Set([
   "od-local.mjs",
   "ka/od-local-policy.mjs",
   "ka/od-local-policy.test.mjs",
+  // KA fork only: release-port ledger that refuses a release-branch switch dropping KA commits (INC-1023) + its node:test.
+  "ka/release-ports.mjs",
+  "ka/release-ports.test.mjs",
   "scripts/scaffold-html-ppt-skills.mjs",
   "scripts/sync-hyperframes-skill.mjs",
   "scripts/verify-media-models.mjs",
