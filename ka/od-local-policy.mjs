@@ -127,3 +127,45 @@ export function parseWmiCreateOutput(out) {
   const m = String(out ?? '').trim().match(/^(\d+) (\d+)$/);
   return m && m[1] === '0' && Number(m[2]) > 0 ? Number(m[2]) : null;
 }
+
+/*
+ * Orphaned sidecar stamp (INC-1023, 08/12 after the 22:20 reboot): `tools-dev start` refuses to launch while a process
+ * still carries the app's stamp but serves no IPC, and asks for `tools-dev stop <app>` first. The watchdog used to count
+ * that as a failed restart forever. Stopping is safe only when nothing serves the port (no daemon, so no run to cut) and
+ * every stamped process is old enough not to be a launch still in progress (startup has taken up to ~3 min).
+ */
+export const STALE_STAMP_MIN_AGE_MS = 5 * 60_000;
+
+/** True when tools-dev output is the orphaned-stamp refusal. */
+export function isStaleStampRefusal(output) {
+  return /has active stamped processes but no reachable IPC status/.test(String(output ?? ''));
+}
+
+/** Stamp argv of a tools-dev sidecar; the five fields, in the order tools-dev writes them. */
+export function sidecarStampArgs(app, namespace) {
+  return [
+    '--od-stamp-channel=local', `--od-stamp-namespace=${namespace}`, '--od-stamp-source=tools-dev',
+    '--od-stamp-mode=dev', `--od-stamp-app=${app}`,
+  ];
+}
+
+/** True when a process command line carries exactly this app/namespace stamp. */
+export function carriesStamp(commandLine, app, namespace) {
+  const tokens = new Set(String(commandLine ?? '').split(/\s+/));
+  return sidecarStampArgs(app, namespace).every((arg) => tokens.has(arg));
+}
+
+/**
+ * What to do about stamped processes after a refusal.
+ * @param {{ portListening: boolean, stamped: Array<{ pid: number, ageMs: number }>, minAgeMs?: number }} input
+ * @returns {{ action: 'stop' | 'wait', reason: string }}
+ */
+export function staleStampAction({ portListening, stamped, minAgeMs = STALE_STAMP_MIN_AGE_MS }) {
+  if (portListening) return { action: 'wait', reason: 'port is served — a live sidecar, not an orphan' };
+  if (!stamped.length) return { action: 'wait', reason: 'no stamped process left — retry will launch' };
+  const young = stamped.filter((p) => !(p.ageMs >= minAgeMs));
+  if (young.length) {
+    return { action: 'wait', reason: `stamped pid ${young.map((p) => p.pid).join(',')} younger than ${Math.round(minAgeMs / 1000)} s — may be a launch in progress` };
+  }
+  return { action: 'stop', reason: `stamped pid ${stamped.map((p) => p.pid).join(',')} with no listener for >= ${Math.round(minAgeMs / 1000)} s` };
+}

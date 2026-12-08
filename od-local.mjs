@@ -70,7 +70,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   describeDaemonExit, parseWmiCreateOutput, RESTART_DELAY_CAP_MS, RESTART_HEALTHY_RESET_MS, restartDelayMs, sanitizeNodeOptions,
-  wmiCreateScript,
+  wmiCreateScript, isStaleStampRefusal, carriesStamp, staleStampAction, STALE_STAMP_MIN_AGE_MS,
 } from './ka/od-local-policy.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -232,8 +232,12 @@ function wmiCreate(argv) {
   }
 }
 
+/** tools-dev output of the last WMI launch (read by healStaleStamp); empty on the in-place fallback. */
+let lastLaunchOutput = '';
+
 /** `tools-dev start …` — qua WMI tren Windows (ngoai Job cua ben goi), lui ve spawn tai cho khi WMI hong. */
 async function toolsDevStart(args) {
+  lastLaunchOutput = '';
   if (!WMI_LAUNCH) return toolsDev(args);
   mkdirSync(LAUNCH_DIR, { recursive: true });
   const token = `${Date.now()}-${process.pid}`;
@@ -256,7 +260,7 @@ async function toolsDevStart(args) {
     await new Promise((r) => setTimeout(r, 1000));
   }
   rmSync(envFile, { force: true });
-  try { process.stdout.write(readFileSync(logFile, 'utf8')); } catch { /* chua co log */ }
+  try { lastLaunchOutput = readFileSync(logFile, 'utf8'); process.stdout.write(lastLaunchOutput); } catch { /* chua co log */ }
   if (!existsSync(resultFile)) {
     console.error(C.err(`tools-dev ${args.join(' ')} khong xong sau ${LAUNCH_TIMEOUT_MS / 60_000} phut (pid ${pid}).`));
     return false;
@@ -450,6 +454,41 @@ async function clearPort(port, label, { takeover = false } = {}) {
   return true;
 }
 
+const STALE_STAMP_MIN_AGE = Number(process.env.OD_LOCAL_STALE_STAMP_MIN_AGE_MS ?? STALE_STAMP_MIN_AGE_MS);
+/** Last orphaned-stamp decision, for the watchdog log. */
+let lastStaleStamp = null;
+
+/** Processes of this checkout carrying the app's tools-dev stamp, with their age. */
+function stampedProcesses(app) {
+  if (process.platform !== 'win32') return [];
+  const ns = TOOLS_DEV_NAMESPACE || 'default';
+  const out = runPowerShell("Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | ForEach-Object { [pscustomobject]@{ pid = $_.ProcessId; created = $_.CreationDate.ToUniversalTime().ToString('o'); cmd = $_.CommandLine } } | ConvertTo-Json -Compress");
+  const rows = out.trim() ? JSON.parse(out) : [];
+  const root = ROOT.replace(/\//g, '\\').toLowerCase();
+  return (Array.isArray(rows) ? rows : [rows])
+    .filter((r) => carriesStamp(r.cmd, app, ns) && String(r.cmd ?? '').toLowerCase().includes(root))
+    .map((r) => ({ pid: r.pid, ageMs: Date.now() - Date.parse(r.created) }));
+}
+
+/**
+ * After a refused start: if tools-dev refused because of an orphaned stamp and nothing serves the port, run
+ * `tools-dev stop <app>` (no listener means no daemon, so no run to cut) and report true so the caller retries once.
+ */
+function healStaleStamp(app, port) {
+  if (!isStaleStampRefusal(lastLaunchOutput)) return false;
+  let decision;
+  try {
+    decision = staleStampAction({ portListening: listeningPid(port) != null, stamped: stampedProcesses(app), minAgeMs: STALE_STAMP_MIN_AGE });
+  } catch (e) {
+    decision = { action: 'wait', reason: `cannot list stamped processes: ${String(e?.message ?? e).split('\n')[0]}` };
+  }
+  lastStaleStamp = { app, ...decision, at: new Date().toISOString() };
+  console.log(C.warn(`${app}: stamp mo coi — ${decision.action === 'stop' ? 'tools-dev stop roi khoi lai' : 'chua dung'} (${decision.reason})`));
+  if (decision.action !== 'stop') return false;
+  toolsDev(['stop', app]);
+  return true;
+}
+
 /**
  * Bao dam co daemon. Dang chay thi DUNG LAI, khong khoi lai — day la ca cai
  * hop dong: cua so desktop den roi di, server o lai cho toi khi goi `stop`.
@@ -461,7 +500,8 @@ async function ensureDaemon(options = {}) {
   if (!await clearPort(DAEMON_PORT, 'daemon', options)) return null;
 
   console.log('Dang khoi daemon...');
-  if (!await toolsDevStart(['start', 'daemon', '--daemon-port', DAEMON_PORT])) {
+  const start = ['start', 'daemon', '--daemon-port', DAEMON_PORT];
+  if (!await toolsDevStart(start) && !(healStaleStamp('daemon', DAEMON_PORT) && await toolsDevStart(start))) {
     console.error(C.err('Khoi daemon that bai. Log: .tmp\\tools-dev\\default\\logs\\daemon\\'));
     return null;
   }
@@ -483,7 +523,8 @@ async function ensureServer(options) {
 
   console.log('Dang khoi web...');
   if (!await clearPort(WEB_PORT, 'web', options)) return null;
-  if (!await toolsDevStart(['start', 'web', '--daemon-port', DAEMON_PORT, '--web-port', WEB_PORT, ...prodWebArgs()])) {
+  const start = ['start', 'web', '--daemon-port', DAEMON_PORT, '--web-port', WEB_PORT, ...prodWebArgs()];
+  if (!await toolsDevStart(start) && !(healStaleStamp('web', WEB_PORT) && await toolsDevStart(start))) {
     console.error(C.err('Khoi web that bai. Log: .tmp\\tools-dev\\default\\logs\\web\\'));
     return null;
   }
@@ -1340,22 +1381,24 @@ async function cmdWatch() {
     const lastSeen = Date.parse(health?.updatedAt ?? '') || 0;
     if (kind === 'daemon' && health?.state === 'running' && lastSeen && lastSeen < bootAt) {
       wlog('daemon mat do may khoi dong lai — khoi lai, khong tinh la chet', { bootAt: new Date(bootAt).toISOString(), lastSeen: health.updatedAt });
+      lastStaleStamp = null;
       const ok = await ensureDaemon();
-      wlog(`daemon khoi lai ${ok ? 'xong' : 'THAT BAI'}`);
+      wlog(`daemon khoi lai ${ok ? 'xong' : 'THAT BAI'}`, { reason: ok ? null : describeDaemonExit(tailLines(DAEMON_LOG, 400)), staleStamp: lastStaleStamp });
       b.nextAt = Date.now() + restartDelayMs(attempt);
       return;
     }
     // File chet ~25 KB: ghi o lan dau cua chuoi va moi 12 lan sau do (tran 5 phut -> ~1 file/gio khi hong keo dai).
     const evidence = attempt === 1 || attempt % 12 === 0 ? recordDeath(kind, health, commitRing.slice()) : null;
     wlog(`${kind} chet — khoi lai (lan ${attempt})`, { reason, nodeOptionsStripped: SANITIZED_NODE_OPTIONS.stripped, health, evidence });
+    lastStaleStamp = null;
     const ok = kind === 'daemon' ? await ensureDaemon() : await ensureServer();
     const delay = restartDelayMs(attempt);
     b.nextAt = Date.now() + delay;
     if (ok) {
-      wlog(`${kind} khoi lai xong (lan ${attempt})`);
+      wlog(`${kind} khoi lai xong (lan ${attempt})`, lastStaleStamp ? { staleStamp: lastStaleStamp } : undefined);
     } else {
       const after = kind === 'daemon' ? describeDaemonExit(tailLines(DAEMON_LOG, 400)) : null;
-      wlog(`${kind} khoi lai THAT BAI (lan ${attempt}) — thu lai sau ${Math.round(delay / 1000)} s`, { reason: after });
+      wlog(`${kind} khoi lai THAT BAI (lan ${attempt}) — thu lai sau ${Math.round(delay / 1000)} s`, { reason: after, staleStamp: lastStaleStamp });
     }
   }
 
